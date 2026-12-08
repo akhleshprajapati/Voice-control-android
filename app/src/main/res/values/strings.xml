@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Voice Control</string>
+    <string name="accessibility_service_description">Offline hands-free voice control with built-in payment and security protection.</string>
+</resources>
