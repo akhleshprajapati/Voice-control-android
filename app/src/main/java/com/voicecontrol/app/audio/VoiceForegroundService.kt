@@ -2,45 +2,26 @@ package com.voicecontrol.app.audio
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.app.Service
+import android.app.*
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
+import android.media.*
+import android.media.audiofx.*
 import android.os.Build
 import android.os.IBinder
-import com.k2fsa.sherpa.onnx.FeatureConfig
-import com.k2fsa.sherpa.onnx.KeywordSpotter
-import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
-import com.k2fsa.sherpa.onnx.OnlineModelConfig
-import com.k2fsa.sherpa.onnx.OnlineRecognizer
-import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
-import com.k2fsa.sherpa.onnx.OnlineStream
-import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import android.widget.Toast
+import com.k2fsa.sherpa.onnx.*
 import com.voicecontrol.app.accessibility.ActionResult
-import com.voicecontrol.app.data.ModelStorageManager
-import com.voicecontrol.app.data.UserPreferencesRepo
+import com.voicecontrol.app.data.*
 import com.voicecontrol.app.nlu.Tier1FastRouter
 import com.voicecontrol.app.ui.MainActivity
 import dagger.hilt.android.AndroidEntryPoint
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
 import java.io.File
 import javax.inject.Inject
+import kotlin.math.sqrt
 
 @AndroidEntryPoint
 class VoiceForegroundService : Service() {
@@ -56,6 +37,11 @@ class VoiceForegroundService : Service() {
     private var configWatchJob: Job? = null
 
     private var audioRecord: AudioRecord? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
+    private var autoGainControl: AutomaticGainControl? = null
+    private var toneGenerator: ToneGenerator? = null
+
     private var keywordSpotter: KeywordSpotter? = null
     private var kwsStream: OnlineStream? = null
     private var recognizer: OnlineRecognizer? = null
@@ -63,31 +49,34 @@ class VoiceForegroundService : Service() {
 
     private val engineLock = Any()
 
-    private enum class ListenMode {
-        WAITING_FOR_WAKE_WORD,
-        LISTENING_FOR_COMMAND,
-        AWAITING_CONFIRMATION
-    }
+    private enum class ListenMode { WAITING_FOR_WAKE_WORD, LISTENING_FOR_COMMAND, AWAITING_CONFIRMATION }
 
     @Volatile private var mode = ListenMode.WAITING_FOR_WAKE_WORD
     @Volatile private var modeStartedAtMs = 0L
+    @Volatile private var ignoreAudioUntilMs = 0L
+    @Volatile private var heardVoiceInCommand = false
     @Volatile private var pendingConfirmCommand: String? = null
     @Volatile private var activeWakeName = ""
+    @Volatile private var activeOutputMode = OutputMode.BOTH
+    @Volatile private var isOneShotSession = false
 
     companion object {
         const val ACTION_START = "com.voicecontrol.app.action.START_VOICE"
+        const val ACTION_LISTEN_ONCE = "com.voicecontrol.app.action.LISTEN_ONCE"
         const val ACTION_STOP = "com.voicecontrol.app.action.STOP_VOICE"
         private const val CHANNEL_ID = "voice_control_channel"
         private const val NOTIFICATION_ID = 1001
         private const val SAMPLE_RATE = 16000
         private const val COMMAND_TIMEOUT_MS = 6500L
         private const val CONFIRM_TIMEOUT_MS = 6000L
+        private const val NOISE_GATE_RMS = 0.012f
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val action = intent?.action ?: ACTION_START
+        if (action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -107,27 +96,37 @@ class VoiceForegroundService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        if (audioJob?.isActive != true) {
-            tts.initialize()
-            serviceState.setRunning(true)
-            startVoicePipeline()
+        if (audioJob?.isActive == true) {
+            if (action == ACTION_LISTEN_ONCE) enterCommandMode()
+            return START_STICKY
         }
 
+        tts.initialize()
+        serviceState.setRunning(true)
+        startVoicePipeline(forceOneShot = (action == ACTION_LISTEN_ONCE))
         return START_STICKY
     }
 
-    private fun startVoicePipeline() {
+    private fun startVoicePipeline(forceOneShot: Boolean) {
         audioJob = serviceScope.launch {
             try {
                 serviceState.setStatus("Loading offline models...")
                 val initialConfig = prefsRepo.assistantConfig.first()
                 activeWakeName = initialConfig.name.ifBlank { "hey atlas" }
+                activeOutputMode = initialConfig.outputMode
+                isOneShotSession = forceOneShot || initialConfig.triggerMode == ListenTriggerMode.ON_DEMAND
 
-                initEngines(activeWakeName, initialConfig.wakeThreshold)
-                watchWakeNameChanges()
+                initEngines(activeWakeName, initialConfig.wakeThreshold, loadWakeWord = !isOneShotSession)
+                watchConfigChanges()
 
-                serviceState.setStatus("Listening for \"$activeWakeName\"")
-                updateNotification("Say \"$activeWakeName\" to wake")
+                if (isOneShotSession) {
+                    enterCommandMode()
+                } else {
+                    mode = ListenMode.WAITING_FOR_WAKE_WORD
+                    serviceState.setStatus("Listening for \"$activeWakeName\"")
+                    updateNotification("Say \"$activeWakeName\" to wake")
+                }
+
                 runAudioLoop()
             } catch (e: Exception) {
                 serviceState.setStatus("Engine error: ${e.message}")
@@ -137,28 +136,27 @@ class VoiceForegroundService : Service() {
         }
     }
 
-    private fun watchWakeNameChanges() {
+    private fun watchConfigChanges() {
         configWatchJob?.cancel()
         configWatchJob = serviceScope.launch {
-            prefsRepo.assistantConfig
-                .distinctUntilChanged()
-                .collect { config ->
-                    val newName = config.name.trim()
-                    if (newName.isNotEmpty() && newName != activeWakeName) {
-                        activeWakeName = newName
-                        reloadKeywordSpotter(newName, config.wakeThreshold)
-                        if (mode == ListenMode.WAITING_FOR_WAKE_WORD) {
-                            serviceState.setStatus("Listening for \"$activeWakeName\"")
-                            updateNotification("Say \"$activeWakeName\" to wake")
-                        }
+            prefsRepo.assistantConfig.distinctUntilChanged().collect { config ->
+                activeOutputMode = config.outputMode
+                val newName = config.name.trim()
+                if (!isOneShotSession && newName.isNotEmpty() && newName != activeWakeName) {
+                    activeWakeName = newName
+                    reloadKeywordSpotter(newName, config.wakeThreshold)
+                    if (mode == ListenMode.WAITING_FOR_WAKE_WORD) {
+                        serviceState.setStatus("Listening for \"$activeWakeName\"")
+                        updateNotification("Say \"$activeWakeName\" to wake")
                     }
                 }
+            }
         }
     }
 
-    private fun initEngines(wakeName: String, threshold: Float) {
+    private fun initEngines(wakeName: String, threshold: Float, loadWakeWord: Boolean) {
         modelStorage.ensureModelsCopied()
-        reloadKeywordSpotter(wakeName, threshold)
+        if (loadWakeWord) reloadKeywordSpotter(wakeName, threshold)
 
         val sttDir = modelStorage.sttDir
         val sttConfig = OnlineRecognizerConfig(
@@ -208,24 +206,37 @@ class VoiceForegroundService : Service() {
         }
     }
 
+    private fun enterCommandMode() {
+        synchronized(engineLock) { sttStream?.let { recognizer?.reset(it) } }
+        if (activeOutputMode != OutputMode.TEXT) {
+            runCatching {
+                if (toneGenerator == null) toneGenerator = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 65)
+                toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 110)
+            }
+        }
+        ignoreAudioUntilMs = System.currentTimeMillis() + 300L
+        heardVoiceInCommand = false
+        mode = ListenMode.LISTENING_FOR_COMMAND
+        modeStartedAtMs = System.currentTimeMillis()
+        serviceState.setTranscript("")
+        serviceState.setStatus("Speak your command now...")
+        updateNotification("Listening for command...")
+    }
+
     @SuppressLint("MissingPermission")
     private suspend fun runAudioLoop() {
         val minBufBytes = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
-        val chunkShorts = 1600 // 100 ms chunks at 16 kHz
+        val chunkShorts = 1600
         val bufferBytes = maxOf(minBufBytes, chunkShorts * 2 * 4)
 
         val recorder = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            bufferBytes
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufferBytes
         )
         audioRecord = recorder
+        attachAudioEffects(recorder.audioSessionId)
         recorder.startRecording()
 
         val pcmBuffer = ShortArray(chunkShorts)
@@ -233,18 +244,30 @@ class VoiceForegroundService : Service() {
 
         while (serviceScope.isActive && recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
             val readCount = recorder.read(pcmBuffer, 0, pcmBuffer.size)
-            if (readCount <= 0) continue
+            if (readCount <= 0 || System.currentTimeMillis() < ignoreAudioUntilMs) continue
 
+            var sumSquares = 0.0
             for (i in 0 until readCount) {
-                floatBuffer[i] = pcmBuffer[i] / 32768.0f
+                val v = pcmBuffer[i] / 32768.0f
+                floatBuffer[i] = v
+                sumSquares += (v * v).toDouble()
             }
+            val rms = sqrt(sumSquares / readCount).toFloat()
             val samples = if (readCount == floatBuffer.size) floatBuffer else floatBuffer.copyOf(readCount)
 
             when (mode) {
                 ListenMode.WAITING_FOR_WAKE_WORD -> processWakeWord(samples)
-                ListenMode.LISTENING_FOR_COMMAND -> processSpeechCommand(samples)
-                ListenMode.AWAITING_CONFIRMATION -> processConfirmation(samples)
+                ListenMode.LISTENING_FOR_COMMAND -> processSpeechCommand(samples, rms)
+                ListenMode.AWAITING_CONFIRMATION -> processConfirmation(samples, rms)
             }
+        }
+    }
+
+    private fun attachAudioEffects(sessionId: Int) {
+        runCatching {
+            if (NoiseSuppressor.isAvailable()) noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+            if (AcousticEchoCanceler.isAvailable()) echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+            if (AutomaticGainControl.isAvailable()) autoGainControl = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
         }
     }
 
@@ -256,128 +279,94 @@ class VoiceForegroundService : Service() {
             stream.acceptWaveform(samples, SAMPLE_RATE)
             while (spotter.isReady(stream)) {
                 spotter.decode(stream)
-                val result = spotter.getResult(stream)
-                if (result.keyword.isNotBlank()) {
+                if (spotter.getResult(stream).keyword.isNotBlank()) {
                     spotter.reset(stream)
                     detected = true
                     break
                 }
             }
-            if (detected) {
-                sttStream?.let { recognizer?.reset(it) }
-            }
         }
-
-        if (detected) {
-            mode = ListenMode.LISTENING_FOR_COMMAND
-            modeStartedAtMs = System.currentTimeMillis()
-            serviceState.setTranscript("")
-            serviceState.setStatus("Heard \"$activeWakeName\" — speak your command")
-            updateNotification("Listening for command...")
-            tts.speak("Listening")
-        }
+        if (detected) enterCommandMode()
     }
 
-    private suspend fun processSpeechCommand(samples: FloatArray) {
+    private suspend fun processSpeechCommand(samples: FloatArray, rms: Float) {
+        val timedOut = System.currentTimeMillis() - modeStartedAtMs >= COMMAND_TIMEOUT_MS
+        if (!heardVoiceInCommand && rms < NOISE_GATE_RMS && !timedOut) return
+        if (rms >= NOISE_GATE_RMS) heardVoiceInCommand = true
+
         var partialText = ""
         var endpointReached = false
-
         synchronized(engineLock) {
             val rec = recognizer ?: return
             val stream = sttStream ?: return
             stream.acceptWaveform(samples, SAMPLE_RATE)
-            while (rec.isReady(stream)) {
-                rec.decode(stream)
-            }
+            while (rec.isReady(stream)) rec.decode(stream)
             partialText = rec.getResult(stream).text.trim()
             endpointReached = rec.isEndpoint(stream)
-            if (endpointReached) {
-                rec.reset(stream)
-            }
+            if (endpointReached) rec.reset(stream)
         }
 
-        if (partialText.isNotEmpty()) {
-            serviceState.setTranscript(partialText)
-        }
-
-        val timedOut = System.currentTimeMillis() - modeStartedAtMs >= COMMAND_TIMEOUT_MS
+        if (partialText.isNotEmpty()) serviceState.setTranscript(partialText)
         if (!endpointReached && !timedOut) return
-
-        if (timedOut) {
-            synchronized(engineLock) { sttStream?.let { recognizer?.reset(it) } }
-        }
+        if (timedOut) synchronized(engineLock) { sttStream?.let { recognizer?.reset(it) } }
 
         if (partialText.isEmpty()) {
-            returnToWakeMode("No command heard.")
+            deliverOutput("No command heard.")
+            finishOrReturnToWake("No command heard.")
             return
         }
 
         val lower = partialText.lowercase()
         if (lower == "stop" || lower == "cancel") {
-            tts.speak("Cancelled")
-            returnToWakeMode("Cancelled.")
+            deliverOutput("Cancelled")
+            finishOrReturnToWake("Cancelled.")
             return
         }
 
         val result = withContext(Dispatchers.Main) {
-            tier1Router.execute(partialText, confirmed = false)
+            tier1Router.execute(partialText, confirmed = false, wakeName = activeWakeName)
         }
-
         when (result) {
-            is ActionResult.Success -> {
-                tts.speak(result.message)
-                returnToWakeMode(result.message)
-            }
-            is ActionResult.Blocked -> {
-                tts.speak("Blocked. ${result.reason}")
-                returnToWakeMode("Blocked: ${result.reason}")
-            }
+            is ActionResult.Success -> { deliverOutput(result.message); finishOrReturnToWake(result.message) }
+            is ActionResult.Blocked -> { deliverOutput("Blocked: ${result.reason}"); finishOrReturnToWake("Blocked: ${result.reason}") }
+            is ActionResult.Failed -> { deliverOutput(result.reason); finishOrReturnToWake(result.reason) }
             is ActionResult.NeedsConfirmation -> {
                 pendingConfirmCommand = partialText
+                heardVoiceInCommand = false
                 mode = ListenMode.AWAITING_CONFIRMATION
                 modeStartedAtMs = System.currentTimeMillis()
                 serviceState.setStatus("Confirm action? Say Confirm or Cancel")
-                serviceState.setResult(result.reason)
-                tts.speak("${result.reason} Say confirm or cancel.")
-            }
-            is ActionResult.Failed -> {
-                tts.speak(result.reason)
-                returnToWakeMode(result.reason)
+                deliverOutput("${result.reason} Say confirm or cancel.")
             }
         }
     }
 
-    private suspend fun processConfirmation(samples: FloatArray) {
+    private suspend fun processConfirmation(samples: FloatArray, rms: Float) {
+        val timedOut = System.currentTimeMillis() - modeStartedAtMs >= CONFIRM_TIMEOUT_MS
+        if (!heardVoiceInCommand && rms < NOISE_GATE_RMS && !timedOut) return
+        if (rms >= NOISE_GATE_RMS) heardVoiceInCommand = true
+
         var reply = ""
         var endpointReached = false
-
         synchronized(engineLock) {
             val rec = recognizer ?: return
             val stream = sttStream ?: return
             stream.acceptWaveform(samples, SAMPLE_RATE)
-            while (rec.isReady(stream)) {
-                rec.decode(stream)
-            }
+            while (rec.isReady(stream)) rec.decode(stream)
             reply = rec.getResult(stream).text.trim().lowercase()
             endpointReached = rec.isEndpoint(stream)
-            if (endpointReached) {
-                rec.reset(stream)
-            }
+            if (endpointReached) rec.reset(stream)
         }
 
-        val timedOut = System.currentTimeMillis() - modeStartedAtMs >= CONFIRM_TIMEOUT_MS
         if (!endpointReached && !timedOut) return
-
-        if (timedOut) {
-            synchronized(engineLock) { sttStream?.let { recognizer?.reset(it) } }
-        }
+        if (timedOut) synchronized(engineLock) { sttStream?.let { recognizer?.reset(it) } }
 
         val commandToRun = pendingConfirmCommand
         pendingConfirmCommand = null
 
         if (commandToRun != null && (reply.contains("confirm") || reply.contains("yes"))) {
             val result = withContext(Dispatchers.Main) {
-                tier1Router.execute(commandToRun, confirmed = true)
+                tier1Router.execute(commandToRun, confirmed = true, wakeName = activeWakeName)
             }
             val msg = when (result) {
                 is ActionResult.Success -> result.message
@@ -385,100 +374,84 @@ class VoiceForegroundService : Service() {
                 is ActionResult.Failed -> result.reason
                 is ActionResult.NeedsConfirmation -> "Cancelled."
             }
-            tts.speak(msg)
-            returnToWakeMode(msg)
+            deliverOutput(msg)
+            finishOrReturnToWake(msg)
         } else {
-            tts.speak("Action cancelled")
-            returnToWakeMode("Action cancelled for safety.")
+            deliverOutput("Action cancelled for safety.")
+            finishOrReturnToWake("Action cancelled for safety.")
         }
     }
 
-    private fun returnToWakeMode(resultMessage: String) {
+    private suspend fun deliverOutput(message: String) {
+        serviceState.setResult(message)
+        if (activeOutputMode == OutputMode.TEXT || activeOutputMode == OutputMode.BOTH) {
+            withContext(Dispatchers.Main) { Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show() }
+        }
+        if (activeOutputMode == OutputMode.VOICE || activeOutputMode == OutputMode.BOTH) {
+            ignoreAudioUntilMs = System.currentTimeMillis() + minOf(2500L, 650L + message.length * 55L)
+            tts.speak(message)
+        }
+    }
+
+    private suspend fun finishOrReturnToWake(resultMessage: String) {
         pendingConfirmCommand = null
-        mode = ListenMode.WAITING_FOR_WAKE_WORD
         serviceState.setResult(resultMessage)
+        if (isOneShotSession) {
+            serviceState.setStatus("Task done — Mic Off")
+            if (activeOutputMode == OutputMode.VOICE || activeOutputMode == OutputMode.BOTH) delay(1400L)
+            stopSelf()
+            return
+        }
+        mode = ListenMode.WAITING_FOR_WAKE_WORD
         serviceState.setStatus("Listening for \"$activeWakeName\"")
         updateNotification("Say \"$activeWakeName\" to wake")
     }
 
     private fun createNotificationChannel() {
         val manager = getSystemService(NotificationManager::class.java)
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "Offline Voice Control",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = "Keeps offline wake-word listening active"
-        }
-        manager.createNotificationChannel(channel)
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Offline Voice Control", NotificationManager.IMPORTANCE_LOW)
+        )
     }
 
     private fun buildNotification(content: String): Notification {
-        val openIntent = Intent(this, MainActivity::class.java)
         val pendingOpen = PendingIntent.getActivity(
-            this,
-            0,
-            openIntent,
+            this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-
-        val stopIntent = Intent(this, VoiceForegroundService::class.java).apply {
-            action = ACTION_STOP
-        }
         val pendingStop = PendingIntent.getService(
-            this,
-            1,
-            stopIntent,
+            this, 1, Intent(this, VoiceForegroundService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Voice Control (Offline)")
             .setContentText(content)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pendingOpen)
-            .addAction(
-                Notification.Action.Builder(
-                    null,
-                    "Stop",
-                    pendingStop
-                ).build()
-            )
+            .addAction(Notification.Action.Builder(null, "Stop", pendingStop).build())
             .setOngoing(true)
             .build()
     }
 
     private fun updateNotification(content: String) {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildNotification(content))
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(content))
     }
 
     override fun onDestroy() {
         serviceState.setRunning(false)
-        serviceState.setStatus("Stopped")
-
+        if (!isOneShotSession) serviceState.setStatus("Stopped")
         configWatchJob?.cancel()
         audioJob?.cancel()
-
-        try {
-            audioRecord?.stop()
-            audioRecord?.release()
-        } catch (_: Exception) {
-        }
-        audioRecord = null
-
+        runCatching { noiseSuppressor?.release() }
+        runCatching { echoCanceler?.release() }
+        runCatching { autoGainControl?.release() }
+        runCatching { toneGenerator?.release() }
+        runCatching { audioRecord?.stop(); audioRecord?.release() }
         synchronized(engineLock) {
-            kwsStream?.release()
-            keywordSpotter?.release()
-            sttStream?.release()
-            recognizer?.release()
-            kwsStream = null
-            keywordSpotter = null
-            sttStream = null
-            recognizer = null
+            kwsStream?.release(); keywordSpotter?.release()
+            sttStream?.release(); recognizer?.release()
+            kwsStream = null; keywordSpotter = null; sttStream = null; recognizer = null
         }
-
-        tts.stop()
         serviceScope.cancel()
         super.onDestroy()
     }
