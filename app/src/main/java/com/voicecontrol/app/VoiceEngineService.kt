@@ -61,6 +61,8 @@ class VoiceEngineService : Service() {
     private var isTtsSpeaking = false
     private var isCapturingCommand = false
     private var oneShotMode = false
+    private var busyRetries = 0
+    private var listenJob: Job? = null
     private var restartJob: Job? = null
     private var hideHudJob: Job? = null
 
@@ -92,7 +94,7 @@ class VoiceEngineService : Service() {
                         mainHandler.postDelayed({
                             isTtsSpeaking = false
                             if (pendingCommand == null) resumeIdleState()
-                        }, 260L)
+                        }, 300L)
                     }
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
@@ -143,6 +145,7 @@ class VoiceEngineService : Service() {
     }
 
     override fun onDestroy() {
+        listenJob?.cancel()
         restartJob?.cancel()
         hideHudJob?.cancel()
         destroyRecognizer()
@@ -195,37 +198,42 @@ class VoiceEngineService : Service() {
 
         if (prefs.wakeAlwaysOn && prefs.isNameSet && !isTtsSpeaking) {
             EngineState.statusText.value = "Waiting for \"${prefs.wakeName}\""
-            startListening(forCommand = false)
+            startListening(forCommand = false, delayMs = 350L)
         } else {
+            listenJob?.cancel()
             destroyRecognizer()
             EngineState.statusText.value = if (prefs.orbAlwaysOn) "Tap Floating Orb" else "Idle"
         }
     }
 
     private fun beginCommandCapture() {
+        listenJob?.cancel()
         restartJob?.cancel()
         hideHudJob?.cancel()
         pendingCommand = null
+        busyRetries = 0
         runCatching { tts?.stop() }
         isTtsSpeaking = false
 
         isCapturingCommand = true
         EngineState.isCapturingCommand.value = true
         EngineState.liveTranscript.value = ""
-        EngineState.statusText.value = "Listening..."
-        showHud(status = "Listening...", body = "Speak your command", showConfirm = false)
-        startListening(forCommand = true)
+        EngineState.statusText.value = "Opening mic..."
+        showHud(status = "Opening mic...", body = "Wait a split second...", showConfirm = false)
+        startListening(forCommand = true, delayMs = 350L)
     }
 
     private fun destroyRecognizer() {
         runCatching {
+            recognizer?.setRecognitionListener(null)
             recognizer?.cancel()
             recognizer?.destroy()
         }
         recognizer = null
     }
 
-    private fun startListening(forCommand: Boolean) {
+    private fun startListening(forCommand: Boolean, delayMs: Long = 350L) {
+        listenJob?.cancel()
         if (isTtsSpeaking) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             EngineState.statusText.value = "Speech service unavailable"
@@ -233,66 +241,88 @@ class VoiceEngineService : Service() {
         }
         destroyRecognizer()
 
-        val sr = SpeechRecognizer.createSpeechRecognizer(this)
-        recognizer = sr
-        sr.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) = Unit
-            override fun onBeginningOfSpeech() = Unit
-            override fun onRmsChanged(rmsdB: Float) = Unit
-            override fun onBufferReceived(buffer: ByteArray?) = Unit
-            override fun onEndOfSpeech() = Unit
-            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        listenJob = serviceScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            if (isTtsSpeaking) return@launch
 
-            override fun onPartialResults(partialResults: Bundle?) {
-                val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()?.trim().orEmpty()
-                if (text.isEmpty()) return
+            val sr = SpeechRecognizer.createSpeechRecognizer(this@VoiceEngineService)
+            recognizer = sr
+            sr.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    busyRetries = 0
+                    if (forCommand) {
+                        EngineState.statusText.value = "Listening..."
+                        showHud("Listening...", "Speak your command now", showConfirm = false)
+                    }
+                }
+                override fun onBeginningOfSpeech() = Unit
+                override fun onRmsChanged(rmsdB: Float) = Unit
+                override fun onBufferReceived(buffer: ByteArray?) = Unit
+                override fun onEndOfSpeech() = Unit
+                override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
-                if (forCommand) {
-                    EngineState.liveTranscript.value = text
-                    showHud("Listening...", text, showConfirm = false)
-                } else {
-                    val wake = AppPrefs.state.value.wakeName.trim().lowercase()
-                    if (wake.isNotEmpty() && text.lowercase().contains(wake)) {
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()?.trim().orEmpty()
+                    if (text.isEmpty()) return
+
+                    if (forCommand) {
                         EngineState.liveTranscript.value = text
-                    }
-                }
-            }
-
-            override fun onResults(results: Bundle?) {
-                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()?.trim().orEmpty()
-                if (forCommand) {
-                    if (spoken.isEmpty()) {
-                        finishExecution(ExecResult.Failed("Didn't catch that."))
+                        showHud("Listening...", text, showConfirm = false)
                     } else {
-                        EngineState.liveTranscript.value = spoken
-                        executeSpokenCommand(spoken, confirmed = false)
+                        val wake = AppPrefs.state.value.wakeName.trim().lowercase()
+                        if (wake.isNotEmpty() && text.lowercase().contains(wake)) {
+                            EngineState.liveTranscript.value = text
+                        }
                     }
-                } else {
-                    handleWakePhrase(spoken)
                 }
-            }
 
-            override fun onError(error: Int) {
-                if (forCommand) {
-                    val msg = if (error == SpeechRecognizer.ERROR_NO_MATCH ||
-                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-                    ) "No command heard." else "Mic busy, try again."
-                    finishExecution(ExecResult.Failed(msg))
-                } else {
-                    scheduleWakeRestart()
+                override fun onResults(results: Bundle?) {
+                    val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()?.trim().orEmpty()
+                    if (forCommand) {
+                        if (spoken.isEmpty()) {
+                            finishExecution(ExecResult.Failed("Didn't catch that."))
+                        } else {
+                            EngineState.liveTranscript.value = spoken
+                            executeSpokenCommand(spoken, confirmed = false)
+                        }
+                    } else {
+                        handleWakePhrase(spoken)
+                    }
                 }
-            }
-        })
 
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                override fun onError(error: Int) {
+                    if (forCommand) {
+                        if ((error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                                error == SpeechRecognizer.ERROR_CLIENT) && busyRetries < 2) {
+                            busyRetries++
+                            startListening(forCommand = true, delayMs = 450L)
+                            return
+                        }
+                        val msg = when (error) {
+                            SpeechRecognizer.ERROR_NO_MATCH,
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No command heard."
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Mic busy (code 8). Close apps using mic."
+                            SpeechRecognizer.ERROR_AUDIO -> "Mic audio error (code 3)."
+                            else -> "Speech error (code $error)."
+                        }
+                        finishExecution(ExecResult.Failed(msg))
+                    } else {
+                        val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 900L else 400L
+                        scheduleWakeRestart(backoff)
+                    }
+                }
+            })
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
+            sr.startListening(intent)
         }
-        sr.startListening(intent)
     }
 
     private fun handleWakePhrase(spoken: String) {
@@ -300,7 +330,7 @@ class VoiceEngineService : Service() {
         val low = spoken.lowercase()
         val idx = if (wake.isNotEmpty()) low.indexOf(wake) else -1
         if (idx < 0) {
-            scheduleWakeRestart()
+            scheduleWakeRestart(380L)
             return
         }
         val trailing = spoken.substring(idx + wake.length).trim()
@@ -312,10 +342,10 @@ class VoiceEngineService : Service() {
         }
     }
 
-    private fun scheduleWakeRestart() {
+    private fun scheduleWakeRestart(delayMs: Long = 380L) {
         restartJob?.cancel()
         restartJob = serviceScope.launch {
-            delay(320L)
+            delay(delayMs)
             if (!isCapturingCommand && !isTtsSpeaking && pendingCommand == null) {
                 resumeIdleState()
             }
@@ -323,6 +353,7 @@ class VoiceEngineService : Service() {
     }
 
     private fun executeSpokenCommand(command: String, confirmed: Boolean) {
+        listenJob?.cancel()
         destroyRecognizer()
         isCapturingCommand = false
         EngineState.isCapturingCommand.value = false
@@ -383,6 +414,7 @@ class VoiceEngineService : Service() {
     }
 
     private fun speakOut(text: String) {
+        listenJob?.cancel()
         destroyRecognizer()
         isTtsSpeaking = true
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "vc_${System.currentTimeMillis()}")
@@ -414,6 +446,7 @@ class VoiceEngineService : Service() {
                     setPadding(16, 0, 4, 0)
                     setOnClickListener {
                         pendingCommand = null
+                        listenJob?.cancel()
                         destroyRecognizer()
                         removeHud()
                         resumeIdleState()
@@ -462,7 +495,7 @@ class VoiceEngineService : Service() {
                     PixelFormat.TRANSLUCENT
                 ).apply {
                     gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                    y = 70
+                    y = 95
                 }
                 runCatching {
                     windowManager?.addView(card, lp)
