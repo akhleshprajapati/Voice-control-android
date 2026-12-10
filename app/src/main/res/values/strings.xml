@@ -1,4 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Voice Control</string>
-    <string name="accessibility_service_description">Offline hands-free voice control with built-in payment and security protection.</string>
+    <string name="accessibility_desc">Controls apps, taps, typing, and scrolling hands-free using your voice.</string>
 </resources>
