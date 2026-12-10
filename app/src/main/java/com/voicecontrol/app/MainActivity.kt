@@ -107,6 +107,9 @@ private fun sendEngineAction(context: Context, action: String) {
     }
 }
 
+private fun hasPerm(context: Context, permission: String): Boolean =
+    ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
 private fun isAccessibilityEnabled(context: Context): Boolean {
     val expected = ComponentName(context, VoiceAccessibility::class.java).flattenToString()
     val enabled = Settings.Secure.getString(
@@ -131,12 +134,9 @@ private fun DashboardScreen() {
     val transcript by EngineState.liveTranscript.collectAsState()
     val lastResult by EngineState.lastResult.collectAsState()
 
-    var hasMic by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-        )
-    }
+    var hasMic by remember { mutableStateOf(hasPerm(context, Manifest.permission.RECORD_AUDIO)) }
+    var hasContacts by remember { mutableStateOf(hasPerm(context, Manifest.permission.READ_CONTACTS)) }
+    var hasCall by remember { mutableStateOf(hasPerm(context, Manifest.permission.CALL_PHONE)) }
     var hasOverlay by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var hasA11y by remember { mutableStateOf(isAccessibilityEnabled(context)) }
     var editingName by remember { mutableStateOf(!prefs.isNameSet) }
@@ -145,9 +145,9 @@ private fun DashboardScreen() {
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { res ->
-        hasMic = res[Manifest.permission.RECORD_AUDIO] == true ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
+        hasMic = res[Manifest.permission.RECORD_AUDIO] == true || hasPerm(context, Manifest.permission.RECORD_AUDIO)
+        hasContacts = res[Manifest.permission.READ_CONTACTS] == true || hasPerm(context, Manifest.permission.READ_CONTACTS)
+        hasCall = res[Manifest.permission.CALL_PHONE] == true || hasPerm(context, Manifest.permission.CALL_PHONE)
         if (hasMic && AppPrefs.state.value.isNameSet) {
             sendEngineAction(context, VoiceEngineService.ACTION_START)
         }
@@ -156,8 +156,9 @@ private fun DashboardScreen() {
     DisposableEffect(lifecycleOwner) {
         val obs = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                    PackageManager.PERMISSION_GRANTED
+                hasMic = hasPerm(context, Manifest.permission.RECORD_AUDIO)
+                hasContacts = hasPerm(context, Manifest.permission.READ_CONTACTS)
+                hasCall = hasPerm(context, Manifest.permission.CALL_PHONE)
                 hasOverlay = Settings.canDrawOverlays(context)
                 hasA11y = isAccessibilityEnabled(context)
                 EngineState.isAccessibilityOn.value = hasA11y
@@ -190,7 +191,7 @@ private fun DashboardScreen() {
             )
         }
 
-        if (!hasMic || !hasOverlay || !hasA11y) {
+        if (!hasMic || !hasContacts || !hasCall || !hasOverlay || !hasA11y) {
             Card(
                 shape = cardShape,
                 colors = CardDefaults.cardColors(containerColor = SetupCardBg),
@@ -211,6 +212,16 @@ private fun DashboardScreen() {
                                 permLauncher.launch(req)
                             }
                         ) { Text("Grant Microphone") }
+                    }
+                    if (!hasContacts || !hasCall) {
+                        Button(
+                            colors = ButtonDefaults.buttonColors(containerColor = VioletAccent),
+                            onClick = {
+                                permLauncher.launch(
+                                    arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE)
+                                )
+                            }
+                        ) { Text("Grant Contacts & Phone") }
                     }
                     if (!hasOverlay) {
                         Button(

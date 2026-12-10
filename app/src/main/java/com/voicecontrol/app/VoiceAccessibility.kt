@@ -6,10 +6,12 @@ import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 
 class VoiceAccessibility : AccessibilityService() {
 
@@ -61,14 +63,17 @@ class VoiceAccessibility : AccessibilityService() {
         return if (performGlobalAction(action)) ExecResult.Success("Done") else ExecResult.Failed("Action failed.")
     }
 
-    fun clickText(query: String, confirmed: Boolean = false): ExecResult {
+    fun clickText(query: String, confirmed: Boolean = false, skipEditable: Boolean = false): ExecResult {
         val root = rootInActiveWindow ?: return ExecResult.Failed("Cannot read screen.")
         val pkg = root.packageName?.toString()
         if (SafetyFirewall.isProtectedPackage(pkg)) return ExecResult.Blocked("Protected app.")
 
-        val nodes = collectNodes(root)
+        val nodes = collectNodes(root).filter { (!skipEditable || !it.isEditable) && nodeLabel(it).isNotEmpty() }
         val target = nodes.firstOrNull { nodeLabel(it).equals(query, ignoreCase = true) }
             ?: nodes.firstOrNull { nodeLabel(it).contains(query, ignoreCase = true) }
+            ?: nodes.map { it to ContactHelper.matchScore(query, nodeLabel(it)) }
+                .filter { it.second >= 0.82 }
+                .maxByOrNull { it.second }?.first
             ?: return ExecResult.Failed("Could not find '$query'.")
 
         val label = nodeLabel(target).ifEmpty { query }
@@ -78,15 +83,7 @@ class VoiceAccessibility : AccessibilityService() {
             Decision.Allow -> Unit
         }
 
-        var cur: AccessibilityNodeInfo? = target
-        while (cur != null) {
-            if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                return ExecResult.Success("Tapped $label")
-            }
-            cur = cur.parent
-        }
-        val rect = Rect().also { target.getBoundsInScreen(it) }
-        return if (tapPoint(rect.centerX().toFloat(), rect.centerY().toFloat())) {
+        return if (clickNodeOrBounds(target)) {
             ExecResult.Success("Tapped $label")
         } else ExecResult.Failed("Could not tap '$label'.")
     }
@@ -94,8 +91,8 @@ class VoiceAccessibility : AccessibilityService() {
     suspend fun searchFor(query: String, confirmed: Boolean = false): ExecResult {
         val root = rootInActiveWindow ?: return ExecResult.Failed("Cannot read screen.")
         if (collectNodes(root).none { it.isEditable }) {
-            clickText("search", confirmed = true)
-            delay(450L)
+            clickText("search", confirmed = true, skipEditable = true)
+            delay(500L)
         }
         return typeText(query, submitSearch = true, confirmed = confirmed)
     }
@@ -119,10 +116,89 @@ class VoiceAccessibility : AccessibilityService() {
         if (!field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
             return ExecResult.Failed("Could not type text.")
         }
-        if (submitSearch) {
+        if (submitSearch && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }
         return ExecResult.Success(if (submitSearch) "Searched '$text'" else "Typed '$text'")
+    }
+
+    suspend fun searchAndPlay(query: String): ExecResult {
+        val searched = searchFor(query, confirmed = true)
+        if (searched !is ExecResult.Success) return searched
+        delay(1300L)
+        val played = playResult(0)
+        return if (played is ExecResult.Success) {
+            ExecResult.Success("Playing $query")
+        } else searched
+    }
+
+    fun playResult(index: Int = 0): ExecResult {
+        val root = rootInActiveWindow ?: return ExecResult.Failed("Cannot read screen.")
+        val pkg = root.packageName?.toString()
+        if (SafetyFirewall.isProtectedPackage(pkg)) return ExecResult.Blocked("Protected app.")
+
+        val ignoreLabels = setOf(
+            "search", "search youtube", "back", "navigate up", "more options",
+            "cast", "voice search", "clear query", "home", "shorts",
+            "subscriptions", "you", "library", "filters", "all"
+        )
+        val rawCards = collectNodes(root).filter { node ->
+            if (!node.isClickable || node.isEditable) return@filter false
+            val rect = Rect().also { node.getBoundsInScreen(it) }
+            val label = nodeLabel(node).lowercase()
+            rect.top > 230 && rect.height() > 110 && rect.width() > 260 && label !in ignoreLabels
+        }
+
+        val distinctRows = ArrayList<AccessibilityNodeInfo>()
+        for (node in rawCards) {
+            val r = Rect().also { node.getBoundsInScreen(it) }
+            val overlaps = distinctRows.any { existing ->
+                val er = Rect().also { existing.getBoundsInScreen(it) }
+                abs(er.top - r.top) < 60
+            }
+            if (!overlaps) distinctRows.add(node)
+        }
+
+        val target = distinctRows.getOrNull(index)
+            ?: return ExecResult.Failed("No playable item #${index + 1} on screen.")
+        return if (clickNodeOrBounds(target)) {
+            ExecResult.Success("Playing #${index + 1}")
+        } else ExecResult.Failed("Could not start playback.")
+    }
+
+    suspend fun openChatOrItem(rawTarget: String): ExecResult {
+        val clean = rawTarget
+            .replace(Regex("\\s+(?:chat|conversation|profile)$", RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (clean.isEmpty()) return ExecResult.Failed("No chat name given.")
+
+        val resolved = ContactHelper.findPhoneContact(this, clean)?.name ?: clean
+        val direct = clickText(resolved, confirmed = true, skipEditable = true)
+        if (direct is ExecResult.Success) return ExecResult.Success("Opened $resolved")
+
+        val searched = searchFor(resolved, confirmed = true)
+        if (searched !is ExecResult.Success) return ExecResult.Failed("Could not search for '$resolved'.")
+        delay(750L)
+
+        val afterSearch = clickText(resolved, confirmed = true, skipEditable = true)
+        return if (afterSearch is ExecResult.Success) {
+            ExecResult.Success("Opened $resolved")
+        } else ExecResult.Failed("Chat '$resolved' not found.")
+    }
+
+    suspend fun sendMessage(text: String, confirmed: Boolean): ExecResult {
+        val root = rootInActiveWindow ?: return ExecResult.Failed("Cannot read screen.")
+        val pkg = root.packageName?.toString()
+        when (val dec = SafetyFirewall.evaluate(this, pkg, "send message: $text")) {
+            is Decision.Block -> return ExecResult.Blocked(dec.reason)
+            is Decision.Confirm -> if (!confirmed) return ExecResult.Confirm(dec.reason, "message $text")
+            Decision.Allow -> Unit
+        }
+        val typed = typeText(text, submitSearch = false, confirmed = true)
+        if (typed !is ExecResult.Success) return typed
+        delay(300L)
+        val sent = clickText("send", confirmed = true, skipEditable = true)
+        return if (sent is ExecResult.Success) ExecResult.Success("Sent '$text'") else typed
     }
 
     fun scroll(down: Boolean): ExecResult {
@@ -134,6 +210,16 @@ class VoiceAccessibility : AccessibilityService() {
         return if (scroller.performAction(act)) {
             ExecResult.Success(if (down) "Scrolled down" else "Scrolled up")
         } else ExecResult.Failed("Scroll failed.")
+    }
+
+    private fun clickNodeOrBounds(target: AccessibilityNodeInfo): Boolean {
+        var cur: AccessibilityNodeInfo? = target
+        while (cur != null) {
+            if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            cur = cur.parent
+        }
+        val rect = Rect().also { target.getBoundsInScreen(it) }
+        return tapPoint(rect.centerX().toFloat(), rect.centerY().toFloat())
     }
 
     private fun collectNodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
